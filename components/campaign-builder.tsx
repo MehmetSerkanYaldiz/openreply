@@ -18,6 +18,14 @@ import { useRouter } from "next/navigation";
 import AccountSelect, { type AccountOption } from "@/components/account-select";
 import PostPicker from "@/components/post-picker";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
+import SurveyEditor, {
+  EMPTY_SURVEY,
+  surveyDraftFromCampaign,
+  surveyDraftFromPreset,
+  surveyPayload,
+  type SurveyDraft,
+} from "@/components/survey-editor";
+import type { SurveyPreset } from "@/lib/survey/presets";
 import { readCache, writeCache } from "@/lib/client-cache";
 import {
   IMPORT_QUEUE_KEY,
@@ -56,6 +64,13 @@ interface LoadedCampaign {
   isActive: boolean;
   instagramAccountId: string;
   trackedLinks?: { destinationUrl: string; label?: string | null }[];
+  surveyEnabled?: boolean;
+  surveyIntroMessage?: string | null;
+  surveyQuestions?: unknown;
+  surveyDisqualifyMessage?: string | null;
+  surveyWhatsappNumber?: string | null;
+  surveyWhatsappButtonLabel?: string | null;
+  surveyWhatsappPrefill?: string | null;
 }
 
 interface CampaignBuilderProps {
@@ -184,6 +199,7 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   const [followUpEnabled, setFollowUpEnabled] = useState(false);
   const [followUpMessage, setFollowUpMessage] = useState("");
   const [followUpDelayMinutes, setFollowUpDelayMinutes] = useState(0);
+  const [survey, setSurvey] = useState<SurveyDraft>(EMPTY_SURVEY);
 
   const [previewTab, setPreviewTab] = useState<PreviewTab>("dm");
 
@@ -293,6 +309,7 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setFollowUpEnabled(c.followUpEnabled ?? false);
         setFollowUpMessage(c.followUpMessage ?? "");
         setFollowUpDelayMinutes(c.followUpDelayMinutes ?? 0);
+        setSurvey(surveyDraftFromCampaign(c));
       })
       .catch(() => setNotFound(true))
       .finally(() => setLoading(false));
@@ -384,6 +401,16 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
     setPostCaption(caption ?? "");
   }
 
+  // A preset fills the survey and the opening DM that starts it. The link DM
+  // is only filled while still empty, so nothing already written is replaced.
+  function applySurveyPreset(preset: SurveyPreset) {
+    setSurvey((current) => surveyDraftFromPreset(preset, current));
+    setOpeningDmEnabled(true);
+    setOpeningDmMessage(preset.openingDmMessage);
+    setOpeningDmButtonLabel(preset.openingDmButtonLabel);
+    setDmMessage((current) => (current.trim() ? current : preset.dmMessage));
+  }
+
   function ensureLinkToken() {
     setDmMessage((cur) => (cur.includes("{link}") ? cur : `${cur.trim()} {link}`.trim()));
   }
@@ -399,6 +426,15 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
     if (!dmMessage.trim()) return setError(t("Add the DM with the link."));
     if (openingDmEnabled && (!openingDmMessage.trim() || !openingDmButtonLabel.trim()))
       return setError(t("Your opening DM needs a message and a button label."));
+    const surveyFields = surveyPayload(survey);
+    if ("error" in surveyFields)
+      return setError(
+        surveyFields.error === "questions"
+          ? t("Each survey question needs text and at least one answer.")
+          : t("Add the message for answers that end the survey.")
+      );
+    if (survey.enabled && !openingDmEnabled)
+      return setError(t("A survey starts from the opening DM's button, so turn on the opening DM."));
 
     setSaving(true);
 
@@ -433,6 +469,7 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
       followUpEnabled,
       followUpMessage: followUpEnabled ? followUpMessage.trim() : "",
       followUpDelayMinutes: followUpEnabled ? followUpDelayMinutes : 0,
+      ...surveyFields.data,
       isActive: activeValue,
     };
 
@@ -876,6 +913,22 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
               </div>
             )}
           </div>
+          <SurveyEditor
+            value={survey}
+            onChange={setSurvey}
+            onLoadPreset={applySurveyPreset}
+            toggle={
+              <Toggle
+                on={survey.enabled}
+                onToggle={() => {
+                  // Answers need an open conversation, which the opening DM's
+                  // button provides, so a survey brings the opening DM with it.
+                  if (!survey.enabled) setOpeningDmEnabled(true);
+                  setSurvey({ ...survey, enabled: !survey.enabled });
+                }}
+              />
+            }
+          />
         </Section>
 
         <Section title={t("And then, they will get")}>
@@ -1026,6 +1079,17 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
             followUpEnabled={followUpEnabled}
             followUpMessage={followUpMessage}
             followUpDelayMinutes={followUpDelayMinutes}
+            survey={
+              survey.enabled
+                ? {
+                    introMessage: survey.introMessage,
+                    questions: survey.questions,
+                    whatsappButtonLabel: survey.whatsappNumber.trim()
+                      ? survey.whatsappButtonLabel
+                      : null,
+                  }
+                : null
+            }
           />
         </div>
       </div>

@@ -13,6 +13,7 @@ import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
+import SurveyResponses from "@/components/survey-responses";
 
 interface Campaign {
   id: string;
@@ -46,6 +47,11 @@ interface Campaign {
     label?: string | null;
     trackedUrl?: string;
   }[];
+  surveyEnabled?: boolean;
+  surveyQuestions?: { text: string; options: { label: string; disqualify?: boolean }[] }[];
+  surveyWhatsappNumber?: string | null;
+  surveyWhatsappButtonLabel?: string | null;
+  surveyIntroMessage?: string | null;
   analytics: {
     sent: number;
     skipped: number;
@@ -55,7 +61,7 @@ interface Campaign {
   };
 }
 
-type Tab = "insights" | "preview";
+type Tab = "insights" | "preview" | "responses";
 
 export default function CampaignDetailPage() {
   const { t } = useI18n();
@@ -249,6 +255,32 @@ export default function CampaignDetailPage() {
           </Summary>
         )}
 
+        {campaign.surveyEnabled && (campaign.surveyQuestions?.length ?? 0) > 0 && (
+          <Summary title={t("Then a survey")}>
+            {campaign.surveyQuestions?.map((question, index) => (
+              <FieldBox key={index}>
+                <p>{question.text}</p>
+                <p className="mt-1 text-xs text-muted">
+                  {question.options
+                    .map((option) =>
+                      option.disqualify
+                        ? `${option.label} (${t("ends the survey")})`
+                        : option.label
+                    )
+                    .join(" · ")}
+                </p>
+              </FieldBox>
+            ))}
+            {campaign.surveyWhatsappNumber && (
+              <p className="text-xs text-muted">
+                {t("The last DM adds a WhatsApp button to +{number}, with their answers filled in.", {
+                  number: campaign.surveyWhatsappNumber,
+                })}
+              </p>
+            )}
+          </Summary>
+        )}
+
         <Summary title={t("And then, they will get a DM")}>
           <FieldBox>{campaign.dmMessage}</FieldBox>
           {hasLink && (
@@ -303,6 +335,11 @@ export default function CampaignDetailPage() {
             <TabButton active={tab === "preview"} onClick={() => setTab("preview")}>
               {t("Preview")}
             </TabButton>
+            {campaign.surveyEnabled && (
+              <TabButton active={tab === "responses"} onClick={() => setTab("responses")}>
+                {t("Responses")}
+              </TabButton>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <Link
@@ -337,6 +374,8 @@ export default function CampaignDetailPage() {
             ))}
           </div>
         )}
+
+        {tab === "responses" && <SurveyResponses campaignId={campaign.id} />}
 
         {tab === "preview" && (
           <div className="flex justify-center sm:justify-start">
@@ -373,6 +412,17 @@ export default function CampaignDetailPage() {
             followUpEnabled={campaign.followUpEnabled ?? false}
             followUpMessage={campaign.followUpMessage ?? ""}
             followUpDelayMinutes={campaign.followUpDelayMinutes ?? 0}
+            survey={
+              campaign.surveyEnabled && campaign.surveyQuestions?.length
+                ? {
+                    introMessage: campaign.surveyIntroMessage ?? "",
+                    questions: campaign.surveyQuestions,
+                    whatsappButtonLabel: campaign.surveyWhatsappNumber
+                      ? campaign.surveyWhatsappButtonLabel ?? ""
+                      : null,
+                  }
+                : null
+            }
           />
           </div>
         )}

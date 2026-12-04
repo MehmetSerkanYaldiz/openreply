@@ -20,6 +20,7 @@ import {
   type ProcessFollowUpJob,
 } from "./client";
 import { prisma } from "@/lib/db/client";
+import type { Prisma } from "@/app/generated/prisma/client";
 import {
   MetaApiError,
   RateLimitError,
@@ -30,9 +31,11 @@ import {
   sendDirectMessage,
   sendDirectMessageWithButton,
   sendDirectMessageWithLinkButton,
+  sendDirectMessageWithPostbackButtons,
   sendPrivateReply,
   sendPrivateReplyWithButton,
   sendPrivateReplyWithLinkButton,
+  type LinkButton,
 } from "@/lib/instagram/provider";
 import {
   createInstagramContext,
@@ -64,6 +67,19 @@ import { TRACKED_LINK_ORDER } from "@/lib/tracking/link-order";
 import { hashRecipientId } from "@/lib/tracking/server";
 
 import { ZernioApiError } from "@/lib/zernio/client";
+import { parseSurveyQuestions, type SurveyQuestion } from "@/lib/survey/schema";
+import {
+  buildSurveyPayload,
+  buildWhatsappPrefill,
+  buildWhatsappUrl,
+  isSurveyPayload,
+  matchTypedAnswer,
+  normalizeAnswerText,
+  parseSurveyAnswers,
+  parseSurveyPayload,
+  recordAnswer,
+  type SurveyAnswer,
+} from "@/lib/survey/survey";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 
@@ -228,14 +244,18 @@ async function sendRevealDirectMessage({
   userId,
   commenterName,
   context,
+  extraButtons = [],
 }: {
   accessToken: InstagramContext;
   automation: RevealAutomation;
   userId: string;
   commenterName: string | null;
   context: string;
+  // Untracked buttons after the campaign's links (the survey's WhatsApp
+  // button). The template's 3-button cap is shared, so links make room.
+  extraButtons?: LinkButton[];
 }): Promise<void> {
-  if (automation.trackedLinks.length === 0) {
+  if (automation.trackedLinks.length === 0 && extraButtons.length === 0) {
     await sendDirectMessage({
       context: accessToken,
       instagramAccountId: automation.instagramAccount.instagramId,
@@ -256,11 +276,14 @@ async function sendRevealDirectMessage({
       commenterName,
     }) || "Here's your link:";
   const recipientToken = hashRecipientId(userId);
-  const buttons = buildLinkButtons(
-    automation.trackedLinks,
-    automation.linkButtonLabel,
-    recipientToken
+  const trackedLinks = automation.trackedLinks.slice(
+    0,
+    Math.max(0, 3 - extraButtons.length)
   );
+  const buttons = [
+    ...buildLinkButtons(trackedLinks, automation.linkButtonLabel, recipientToken),
+    ...extraButtons.slice(0, 3),
+  ];
 
   try {
     await sendDirectMessageWithLinkButton({
@@ -284,13 +307,16 @@ async function sendRevealDirectMessage({
         context: accessToken,
         instagramAccountId: automation.instagramAccount.instagramId,
         userId: userId,
-        message: buildInlineLinkFallback(
-          automation.dmMessage,
-          commenterName,
-          automation.trackedLinks,
-          bodyText,
-          recipientToken
-        ),
+        message: [
+          buildInlineLinkFallback(
+            automation.dmMessage,
+            commenterName,
+            trackedLinks,
+            bodyText,
+            recipientToken
+          ),
+          ...extraButtons.map((button) => button.url),
+        ].join("\n"),
       });
     } catch (fallbackError) {
       throw classifySendError(fallbackError);
@@ -1059,6 +1085,576 @@ async function sendFollowRecheckAck({
   }
 }
 
+// ─── In-DM survey ──────────────────────────────────────────────────────────────
+//
+// With a survey on, the opening DM's button (or a DM keyword) starts a run of
+// questions instead of sending the link. Each question is a button template;
+// tapping an answer fires a `survey:<automationId>:<step>:<option>` postback,
+// and a typed reply that names an answer ("2", "CE") counts too. After the last
+// answer the campaign's link DM goes out, with an optional WhatsApp button that
+// carries the answers. See docs/survey.md.
+
+// How long an unfinished survey keeps listening for typed answers: Instagram's
+// messaging window, after which no question could be re-sent anyway.
+const SURVEY_TYPED_ANSWER_WINDOW_MS = 24 * 60 * 60 * 1000;
+// A typed message equal to the answer just tapped, this soon after, is the tap
+// itself showing up in the thread, not an answer to the next question.
+const SURVEY_TAP_ECHO_MS = 30 * 1000;
+
+type SurveyAutomation = RevealAutomation & {
+  id: string;
+  workspaceId: string;
+  instagramAccountId: string;
+  surveyEnabled: boolean;
+  surveyIntroMessage: string | null;
+  surveyQuestions: unknown;
+  surveyDisqualifyMessage: string | null;
+  surveyWhatsappNumber: string | null;
+  surveyWhatsappButtonLabel: string | null;
+  surveyWhatsappPrefill: string | null;
+  followUpEnabled: boolean;
+  followUpMessage: string | null;
+  followUpDelayMinutes: number | null;
+};
+
+function surveyQuestionsOf(automation: {
+  surveyEnabled?: boolean | null;
+  surveyQuestions?: unknown;
+}): SurveyQuestion[] {
+  return automation.surveyEnabled
+    ? parseSurveyQuestions(automation.surveyQuestions)
+    : [];
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "P2002"
+  );
+}
+
+/**
+ * Ask one question. If Meta rejects the button template, the answers go out as
+ * a numbered list instead; typed replies ("2" or the answer itself) are
+ * accepted, so the survey still works.
+ */
+async function sendSurveyQuestion({
+  accessToken,
+  automation,
+  userId,
+  commenterName,
+  questions,
+  step,
+}: {
+  accessToken: InstagramContext;
+  automation: SurveyAutomation;
+  userId: string;
+  commenterName: string | null;
+  questions: SurveyQuestion[];
+  step: number;
+}): Promise<void> {
+  const question = questions[step];
+  const text = renderMessageWithoutLink({ message: question.text, commenterName });
+  try {
+    await sendDirectMessageWithPostbackButtons({
+      context: accessToken,
+      instagramAccountId: automation.instagramAccount.instagramId,
+      userId,
+      text,
+      buttons: question.options.map((option, index) => ({
+        title: option.label,
+        payload: buildSurveyPayload(automation.id, step, index),
+      })),
+    });
+  } catch (buttonError) {
+    if (!isTemplateRejection(buttonError)) throw buttonError;
+    console.log(
+      "[DM Worker] Survey button template rejected, sending numbered answers:",
+      formatError(buttonError)
+    );
+    try {
+      await sendDirectMessage({
+        context: accessToken,
+        instagramAccountId: automation.instagramAccount.instagramId,
+        userId,
+        message: [
+          text,
+          ...question.options.map((option, index) => `${index + 1}. ${option.label}`),
+        ].join("\n"),
+      });
+    } catch (fallbackError) {
+      throw classifySendError(fallbackError);
+    }
+  }
+}
+
+/** The final DM: the campaign's link DM plus the WhatsApp button, if set. */
+async function sendSurveyCompletion({
+  accessToken,
+  automation,
+  userId,
+  commenterName,
+  answers,
+}: {
+  accessToken: InstagramContext;
+  automation: SurveyAutomation;
+  userId: string;
+  commenterName: string | null;
+  answers: SurveyAnswer[];
+}): Promise<void> {
+  const extraButtons: LinkButton[] = automation.surveyWhatsappNumber
+    ? [
+        {
+          title: automation.surveyWhatsappButtonLabel || "WhatsApp",
+          url: buildWhatsappUrl(
+            automation.surveyWhatsappNumber,
+            buildWhatsappPrefill({
+              prefill: automation.surveyWhatsappPrefill,
+              username: commenterName,
+              answers,
+            })
+          ),
+        },
+      ]
+    : [];
+  await sendRevealDirectMessage({
+    accessToken,
+    automation,
+    userId,
+    commenterName,
+    context: "survey completion",
+    extraButtons,
+  });
+}
+
+function scheduleSurveyFollowUp(
+  automation: SurveyAutomation,
+  userId: string,
+  commenterName: string | null
+) {
+  if (!automation.followUpEnabled || !automation.followUpMessage?.trim()) {
+    return Promise.resolve();
+  }
+  return getDMQueue()
+    .add(
+      FOLLOWUP_JOB_NAME,
+      {
+        instagramAccountId: automation.instagramAccount.instagramId,
+        accountConnectionId: automation.instagramAccountId,
+        userId,
+        automationId: automation.id,
+        commenterName,
+      },
+      {
+        delay: Math.max(0, automation.followUpDelayMinutes ?? 0) * 60_000,
+        jobId: `followup_${automation.id}_${userId}`,
+      }
+    )
+    .then(() => undefined);
+}
+
+/**
+ * Start the survey for someone, or pick it up where they left it. Returns
+ * false when the campaign has no survey to run, so the caller sends the link
+ * the usual way.
+ *
+ * - No run yet, or an earlier run ended early: start at the first question.
+ * - A run in progress: ask the waiting question again.
+ * - A finished run: send the final DM again, the way a repeat tap on a plain
+ *   campaign sends the link again.
+ *
+ * `sendIntro` is for starts without an opening DM (a DM keyword), where the
+ * intro is the first thing the person reads.
+ */
+async function startSurvey({
+  accessToken,
+  automation,
+  userId,
+  commenterName,
+  sendIntro,
+  operationId,
+}: {
+  accessToken: InstagramContext;
+  automation: SurveyAutomation;
+  userId: string;
+  commenterName: string | null;
+  sendIntro: boolean;
+  operationId?: string;
+}): Promise<boolean> {
+  const questions = surveyQuestionsOf(automation);
+  if (questions.length === 0) return false;
+
+  const key = {
+    automationId_respondentId: { automationId: automation.id, respondentId: userId },
+  };
+  let response = await prisma.surveyResponse.findUnique({ where: key });
+  let created = false;
+
+  const once = (send: () => Promise<unknown>) =>
+    operationId ? sendPostbackOnce({ operationId, send }) : send().then(() => true);
+
+  if (response?.status === "COMPLETED") {
+    await once(() =>
+      sendSurveyCompletion({
+        accessToken,
+        automation,
+        userId,
+        commenterName,
+        answers: parseSurveyAnswers(response?.answers),
+      })
+    );
+    return true;
+  }
+
+  if (!response) {
+    try {
+      response = await prisma.surveyResponse.create({
+        data: {
+          workspaceId: automation.workspaceId,
+          automationId: automation.id,
+          instagramAccountId: automation.instagramAccountId,
+          respondentId: userId,
+          respondentName: commenterName,
+        },
+      });
+      created = true;
+    } catch (error) {
+      // Two taps at once: the other one created the run and asks the question.
+      if (isUniqueViolation(error)) return true;
+      throw error;
+    }
+  } else if (
+    response.status === "DISQUALIFIED" ||
+    response.currentStep >= questions.length
+  ) {
+    // Ended early before (say they had no licence yet, and now do), or the
+    // questions were shortened under them: a new run from the top.
+    response = await prisma.surveyResponse.update({
+      where: { id: response.id },
+      data: {
+        status: "IN_PROGRESS",
+        currentStep: 0,
+        answers: [],
+        completedAt: null,
+        startedAt: new Date(),
+        ...(commenterName ? { respondentName: commenterName } : {}),
+      },
+    });
+  }
+
+  const step = response.currentStep;
+  try {
+    await once(async () => {
+      if (step === 0 && sendIntro && automation.surveyIntroMessage?.trim()) {
+        await sendDirectMessage({
+          context: accessToken,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId,
+          message: renderMessageWithoutLink({
+            message: automation.surveyIntroMessage,
+            commenterName,
+          }),
+        });
+      }
+      await sendSurveyQuestion({
+        accessToken,
+        automation,
+        userId,
+        commenterName,
+        questions,
+        step,
+      });
+    });
+  } catch (error) {
+    // Nothing reached them: leave no run behind that a later typed "1" could
+    // answer without the person ever having seen the question.
+    if (created && isConfirmedSendRejection(classifySendError(error))) {
+      await prisma.surveyResponse
+        .delete({ where: { id: response.id } })
+        .catch(() => {});
+    }
+    throw error;
+  }
+  return true;
+}
+
+/**
+ * Record one answer and send what comes next: the next question, the final
+ * DM, or the disqualify message. The answer is claimed with a conditional
+ * update on the step it answers, so a repeated or stale tap (an older
+ * question's button, a webhook delivered twice) changes nothing.
+ */
+async function answerSurvey({
+  data,
+  automationId,
+  userId,
+  step,
+  optionIndex,
+  jobId,
+}: {
+  data: DmQueueJob;
+  automationId: string;
+  userId: string;
+  step: number;
+  optionIndex: number;
+  jobId: string | undefined;
+}): Promise<void> {
+  const automation = await prisma.automation.findFirst({
+    where: { id: automationId, isActive: true, ...connectionScope(data) },
+    include: {
+      instagramAccount: true,
+      trackedLinks: {
+        select: { slug: true, label: true, destinationUrl: true },
+        orderBy: TRACKED_LINK_ORDER,
+      },
+    },
+  });
+  if (
+    !automation ||
+    automation.instagramAccount.instagramId !== data.instagramAccountId ||
+    !hasInstagramCredentials(automation.instagramAccount)
+  ) {
+    return;
+  }
+
+  const questions = surveyQuestionsOf(automation);
+  const question = questions[step];
+  const option = question?.options[optionIndex];
+  if (!option) return;
+
+  const response = await prisma.surveyResponse.findUnique({
+    where: {
+      automationId_respondentId: { automationId, respondentId: userId },
+    },
+  });
+  if (
+    !response ||
+    response.status !== "IN_PROGRESS" ||
+    response.currentStep !== step
+  ) {
+    return;
+  }
+
+  let accessToken: InstagramContext;
+  try {
+    accessToken = await createInstagramContext(
+      automation.instagramAccount,
+      `${jobId}:${automation.id}`
+    );
+  } catch {
+    return;
+  }
+  const commenterName =
+    response.respondentName ??
+    (await resolveRecipientName({
+      context: accessToken,
+      workspaceId: automation.workspaceId,
+      recipientId: userId,
+    }));
+
+  const previousAnswers = parseSurveyAnswers(response.answers);
+  const answers = recordAnswer(response.answers, step, question, optionIndex);
+  const outcome = option.disqualify
+    ? "DISQUALIFIED"
+    : step + 1 >= questions.length
+      ? "COMPLETED"
+      : "IN_PROGRESS";
+
+  const claimed = await prisma.surveyResponse.updateMany({
+    where: { id: response.id, status: "IN_PROGRESS", currentStep: step },
+    data: {
+      answers: answers as unknown as Prisma.InputJsonValue,
+      currentStep: step + 1,
+      status: outcome,
+      completedAt: outcome === "IN_PROGRESS" ? null : new Date(),
+      ...(commenterName && !response.respondentName
+        ? { respondentName: commenterName }
+        : {}),
+    },
+  });
+  if (claimed.count !== 1) return;
+
+  const dedupeId = `reveal:${userId}`;
+  let usage: Awaited<ReturnType<typeof reserveWorkspaceDMSend>> | null = null;
+  try {
+    if (outcome === "IN_PROGRESS") {
+      await sendSurveyQuestion({
+        accessToken,
+        automation,
+        userId,
+        commenterName,
+        questions,
+        step: step + 1,
+      });
+      return;
+    }
+
+    if (outcome === "DISQUALIFIED") {
+      if (automation.surveyDisqualifyMessage?.trim()) {
+        await sendDirectMessage({
+          context: accessToken,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId,
+          message: renderMessageWithTracking({
+            message: automation.surveyDisqualifyMessage,
+            commenterName,
+            trackedLinks: automation.trackedLinks,
+            recipientToken: hashRecipientId(userId),
+          }),
+        });
+      }
+      return;
+    }
+
+    // Completed: the link DM, counted and logged like a button-tap reveal.
+    usage = await reserveWorkspaceDMSend(automation.workspaceId);
+    if (!usage.allowed) {
+      await prisma.dmLog.upsert({
+        where: {
+          automationId_commentId: { automationId: automation.id, commentId: dedupeId },
+        },
+        create: {
+          workspaceId: automation.workspaceId,
+          automationId: automation.id,
+          instagramAccountId: automation.instagramAccountId,
+          commenterId: userId,
+          commenterName,
+          commentText: "(survey completed)",
+          commentId: dedupeId,
+          status: "SKIPPED_PLAN_LIMIT",
+          errorMessage: `Monthly DM limit reached (${usage.limit})`,
+        },
+        update: { status: "SKIPPED_PLAN_LIMIT" },
+      });
+      return;
+    }
+    await sendSurveyCompletion({
+      accessToken,
+      automation,
+      userId,
+      commenterName,
+      answers,
+    });
+    await scheduleSurveyFollowUp(automation, userId, commenterName);
+    await prisma.dmLog.upsert({
+      where: {
+        automationId_commentId: { automationId: automation.id, commentId: dedupeId },
+      },
+      create: {
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        commenterId: userId,
+        commenterName,
+        commentText: "(survey completed)",
+        commentId: dedupeId,
+        status: "SENT",
+        dmSentAt: new Date(),
+      },
+      update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+    });
+  } catch (originalError) {
+    const error = classifySendError(originalError);
+    if (isConfirmedSendRejection(error)) {
+      // Nothing was delivered: put the answer back so the retry, or the
+      // person tapping again, runs this step once more.
+      await prisma.surveyResponse.updateMany({
+        where: { id: response.id, status: outcome, currentStep: step + 1 },
+        data: {
+          answers: previousAnswers as unknown as Prisma.InputJsonValue,
+          currentStep: step,
+          status: "IN_PROGRESS",
+          completedAt: null,
+        },
+      });
+      if (usage?.allowed) {
+        await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
+      }
+    }
+    if (outcome === "COMPLETED") {
+      await prisma.dmLog
+        .upsert({
+          where: {
+            automationId_commentId: { automationId: automation.id, commentId: dedupeId },
+          },
+          create: {
+            workspaceId: automation.workspaceId,
+            automationId: automation.id,
+            instagramAccountId: automation.instagramAccountId,
+            commenterId: userId,
+            commenterName,
+            commentText: "(survey completed)",
+            commentId: dedupeId,
+            status: "FAILED",
+            errorMessage: formatError(error),
+            dmDeliveryUnconfirmed: isDeliveryUnconfirmed(error),
+          },
+          update: {
+            status: "FAILED",
+            errorMessage: formatError(error),
+            dmDeliveryUnconfirmed: isDeliveryUnconfirmed(error),
+          },
+        })
+        .catch(() => {});
+    }
+    throw error;
+  }
+}
+
+/**
+ * A typed DM that answers the question someone's unfinished survey is waiting
+ * on. Returns the answer to record, or null when the text is not one of the
+ * answers (it is then handled like any other DM).
+ */
+async function findTypedSurveyAnswer(
+  data: ProcessMessageJob
+): Promise<{ automationId: string; step: number; optionIndex: number } | null> {
+  const response = await prisma.surveyResponse.findFirst({
+    where: {
+      respondentId: data.senderId,
+      status: "IN_PROGRESS",
+      updatedAt: { gte: new Date(Date.now() - SURVEY_TYPED_ANSWER_WINDOW_MS) },
+      ...(data.accountConnectionId
+        ? { instagramAccountId: data.accountConnectionId }
+        : {}),
+      automation: {
+        isActive: true,
+        surveyEnabled: true,
+        instagramAccount: { instagramId: data.instagramAccountId },
+      },
+    },
+    orderBy: { updatedAt: "desc" },
+    include: {
+      automation: { select: { surveyEnabled: true, surveyQuestions: true } },
+    },
+  });
+  if (!response) return null;
+
+  const question = surveyQuestionsOf(response.automation)[response.currentStep];
+  if (!question) return null;
+
+  const justAnswered = parseSurveyAnswers(response.answers).find(
+    (answer) => answer.step === response.currentStep - 1
+  );
+  if (
+    justAnswered &&
+    Date.now() - response.updatedAt.getTime() < SURVEY_TAP_ECHO_MS &&
+    normalizeAnswerText(justAnswered.answer) === normalizeAnswerText(data.messageText)
+  ) {
+    return null;
+  }
+
+  const optionIndex = matchTypedAnswer(data.messageText, question);
+  if (optionIndex === null) return null;
+  return {
+    automationId: response.automationId,
+    step: response.currentStep,
+    optionIndex,
+  };
+}
+
 /**
  * Deliver the reveal message after a user taps an opening DM's button.
  * The postback payload is `reveal:<automationId>`; the sender is the user's
@@ -1066,6 +1662,13 @@ async function sendFollowRecheckAck({
  */
 async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   const { instagramAccountId, userId, payload, fallback } = job.data;
+
+  // An answer button from a survey question.
+  if (isSurveyPayload(payload)) {
+    const answer = parseSurveyPayload(payload);
+    if (!answer) return;
+    return answerSurvey({ data: job.data, userId, jobId: job.id, ...answer });
+  }
 
   const isFollowCheck = payload.startsWith("followcheck:");
   if (!isFollowCheck && !payload.startsWith("reveal:")) return;
@@ -1257,6 +1860,47 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       }
       return;
     }
+  }
+
+  // With a survey, the tap starts the questions instead of sending the link;
+  // the link follows the last answer (answerSurvey).
+  if (surveyQuestionsOf(automation).length > 0) {
+    if (fallback) {
+      // A read fallback only starts a survey for someone who has none yet.
+      const started = await prisma.surveyResponse.findUnique({
+        where: {
+          automationId_respondentId: {
+            automationId: automation.id,
+            respondentId: userId,
+          },
+        },
+        select: { id: true },
+      });
+      if (started) return;
+    }
+    try {
+      await startSurvey({
+        accessToken,
+        automation,
+        userId,
+        commenterName,
+        sendIntro: false,
+        operationId,
+      });
+    } catch (originalError) {
+      const error = classifySendError(originalError);
+      // Same reasoning as the plain read fallback below: a closed window is
+      // the expected outcome when they never tapped, not a failure.
+      if (fallback && !isDeliveryUnconfirmed(error)) {
+        console.log(
+          "[DM Worker] Read fallback survey not delivered (messaging window closed):",
+          formatError(error),
+        );
+        return;
+      }
+      throw error;
+    }
+    return;
   }
 
   const usage = await reserveWorkspaceDMSend(automation.workspaceId);
@@ -1458,6 +2102,19 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
 
+  // A reply that answers someone's unfinished survey is recorded as that
+  // answer, not matched against campaign keywords.
+  const typedAnswer = await findTypedSurveyAnswer(job.data);
+  if (typedAnswer) {
+    await answerSurvey({
+      data: job.data,
+      userId: senderId,
+      jobId: job.id,
+      ...typedAnswer,
+    });
+    return;
+  }
+
   const automations = await prisma.automation.findMany({
     where: {
       ...connectionScope(job.data),
@@ -1631,6 +2288,16 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
           buttonTitle: automation.followPromptButtonLabel || "I'm following ✅",
           payload: `followcheck:${automation.id}`,
         });
+      } else if (
+        await startSurvey({
+          accessToken,
+          automation,
+          userId: senderId,
+          commenterName,
+          sendIntro: true,
+        })
+      ) {
+        // The survey has started; its last answer sends the link.
       } else {
         await sendRevealDirectMessage({
           accessToken: accessToken,

@@ -2,6 +2,7 @@ import { prisma } from "@/lib/db/client";
 import { generateReportShareSlug } from "@/lib/reports/share";
 import { TRACKED_LINK_ORDER } from "@/lib/tracking/link-order";
 import { generateTrackedLinkSlug } from "@/lib/tracking/server";
+import type { Prisma } from "@/app/generated/prisma/client";
 
 // Matches the campaign name limit the create and update schemas enforce.
 const MAX_NAME_LENGTH = 100;
@@ -63,6 +64,9 @@ export async function duplicateCampaign({
       createdAt: undefined,
       updatedAt: undefined,
       name: buildDuplicateName(settings.name),
+      // A stored JSON value has to be handed back as an input value; the
+      // column is never JSON null (it defaults to an empty list).
+      surveyQuestions: (settings.surveyQuestions ?? []) as Prisma.InputJsonValue,
       isActive: false,
       reportShareSlug: generateReportShareSlug(),
       trackedLinks: {

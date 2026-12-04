@@ -86,6 +86,7 @@ model Workspace {
   webhookEvents     WebhookEvent[]
   operationalEvents OperationalEvent[]
   serviceKeys       ServiceKey[]
+  surveyResponses   SurveyResponse[]
 
   @@index([ownerId])
 }
@@ -164,6 +165,7 @@ model InstagramAccount {
   dmLogs      DmLog[]
   linkClicks  LinkClick[]
   followerSnapshots FollowerSnapshot[]
+  surveyResponses   SurveyResponse[]
 
   @@index([workspaceId])
 }
@@ -225,6 +227,19 @@ model Automation {
   wholeWordMatch Boolean @default(true)
   reportShareSlug    String? @unique
   reportShareEnabled Boolean @default(true)
+  // In-DM survey (docs/survey.md): after the opening DM's button, questions go
+  // out one at a time with tap buttons, and the DM with the link follows the
+  // last answer. surveyQuestions holds [{ id, text, options: [{ label,
+  // disqualify }] }], validated by lib/survey/schema.ts.
+  surveyEnabled             Boolean @default(false)
+  surveyIntroMessage        String?
+  surveyQuestions           Json    @default("[]")
+  // Sent instead of the link when an answer marked `disqualify` is chosen.
+  surveyDisqualifyMessage   String?
+  // Optional WhatsApp button added to the final DM, prefilled with the answers.
+  surveyWhatsappNumber      String?
+  surveyWhatsappButtonLabel String?
+  surveyWhatsappPrefill     String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -234,6 +249,7 @@ model Automation {
   dmLogs           DmLog[]
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
+  surveyResponses  SurveyResponse[]
 
   @@index([workspaceId])
   @@index([instagramAccountId])
@@ -444,4 +460,38 @@ model ZernioConnection {
 model PostbackDelivery {
   id String @id
   createdAt DateTime @default(now())
+}
+
+enum SurveyResponseStatus {
+  IN_PROGRESS
+  COMPLETED
+  DISQUALIFIED
+}
+
+/// One person's run through a campaign's in-DM survey. respondentId is their
+/// Instagram-scoped id (the same id their comments and DMs carry). answers is
+/// [{ step, questionId, question, answer }], with the question text copied at
+/// answer time so later edits to the campaign do not rewrite past answers.
+model SurveyResponse {
+  id                 String               @id @default(cuid())
+  workspaceId        String
+  automationId       String
+  instagramAccountId String
+  respondentId       String
+  respondentName     String?
+  status             SurveyResponseStatus @default(IN_PROGRESS)
+  // Index of the question waiting for an answer.
+  currentStep        Int                  @default(0)
+  answers            Json                 @default("[]")
+  startedAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  completedAt        DateTime?
+
+  workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  automation       Automation       @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([automationId, respondentId])
+  @@index([workspaceId])
+  @@index([instagramAccountId, respondentId, status])
 }

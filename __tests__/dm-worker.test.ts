@@ -42,6 +42,10 @@ const {
     operationalEvent: {
       create: vi.fn(),
     },
+    // Looked up for every inbound DM, in case it answers an unfinished survey.
+    surveyResponse: {
+      findFirst: vi.fn(),
+    },
   },
   mockSendPrivateReply: vi.fn(),
   mockSendPrivateReplyWithLinkButton: vi.fn(),
@@ -257,6 +261,7 @@ beforeEach(() => {
     workspaceId: "workspace_123",
   });
   mockPrisma.operationalEvent.create.mockResolvedValue({});
+  mockPrisma.surveyResponse.findFirst.mockResolvedValue(null);
   mockDecryptToken.mockReturnValue("decrypted_token");
   mockMatchKeywords.mockReturnValue({ matched: true, matchedKeyword: "LINK" });
   mockReserveWorkspaceDMSend.mockResolvedValue({

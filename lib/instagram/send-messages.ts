@@ -163,6 +163,39 @@ export async function sendDirectMessageWithButton({
   });
 }
 
+export async function sendDirectMessageWithPostbackButtons({
+  context,
+  instagramAccountId,
+  userId,
+  text,
+  buttons,
+}: {
+  context: InstagramContext;
+  instagramAccountId: string;
+  userId: string;
+  text: string;
+  buttons: meta.PostbackButton[];
+}) {
+  if (context.provider === "META")
+    return meta.sendDirectMessageWithPostbackButtons(
+      context,
+      instagramAccountId,
+      userId,
+      text,
+      buttons
+    );
+  return sendZernioMessage({
+    context,
+    recipientId: userId,
+    text,
+    buttons: buttons.slice(0, 3).map(({ title, payload }) => ({
+      type: "postback",
+      title: title.slice(0, 20),
+      payload,
+    })),
+  });
+}
+
 export async function sendPrivateReplyWithLinkButton({
   context,
   instagramAccountId,

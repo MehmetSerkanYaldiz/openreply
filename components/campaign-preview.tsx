@@ -43,6 +43,16 @@ interface CampaignPreviewProps {
   followUpEnabled: boolean;
   followUpMessage: string;
   followUpDelayMinutes?: number;
+  // The in-DM survey, when switched on: its first question is shown between
+  // the opening DM and the link DM.
+  survey?: PreviewSurvey | null;
+}
+
+export interface PreviewSurvey {
+  introMessage: string;
+  questions: { text: string; options: { label: string }[] }[];
+  // Set when the final DM gets a WhatsApp button.
+  whatsappButtonLabel: string | null;
 }
 
 const SAMPLE_USER = "username";
@@ -328,6 +338,7 @@ function DmScreen({
   followUpDelayMinutes = 0,
   linkUrl,
   inboundMessage,
+  survey,
 }: {
   username: string;
   avatarUrl: string | null;
@@ -348,7 +359,9 @@ function DmScreen({
   followUpDelayMinutes?: number;
   // Present on the keyword-trigger thread: the DM the user sends to start it.
   inboundMessage?: string;
+  survey?: PreviewSurvey | null;
 }) {
+  const firstQuestion = survey?.questions[0];
   const { t } = useI18n();
   return (
     <div className="flex h-full flex-col text-white">
@@ -363,7 +376,7 @@ function DmScreen({
         </span>
       </div>
 
-      <div className="flex-1 space-y-3 px-3 py-4">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-4">
         {inboundMessage !== undefined && (
           <div className="flex justify-end">
             <div className="max-w-[80%] rounded-2xl rounded-br-md bg-accent px-3 py-2 text-sm">
@@ -410,6 +423,47 @@ function DmScreen({
             </div>
           </>
         )}
+        {firstQuestion && (
+          <>
+            {/* The intro only goes out when there was no opening DM to tap. */}
+            {!openingDmEnabled && survey?.introMessage.trim() && (
+              <div className="flex items-end gap-2">
+                <Avatar url={avatarUrl} size={24} />
+                <div className="max-w-[80%] rounded-2xl rounded-bl-md bg-zinc-800 px-3 py-2">
+                  <p className="whitespace-pre-wrap text-sm">
+                    {survey.introMessage.replace(/\{username\}/g, SAMPLE_USER)}
+                  </p>
+                </div>
+              </div>
+            )}
+            <div className="flex items-end gap-2">
+              <Avatar url={avatarUrl} size={24} />
+              <div className="max-w-[80%] overflow-hidden rounded-2xl rounded-bl-md bg-zinc-800">
+                <p className="whitespace-pre-wrap px-3 py-2 text-sm">
+                  {firstQuestion.text.trim() || t("Question text")}
+                </p>
+                {firstQuestion.options.map((option, index) => (
+                  <div
+                    key={index}
+                    className="mx-1.5 mb-1.5 rounded-xl bg-zinc-700 px-4 py-1.5 text-center text-sm font-medium text-white"
+                  >
+                    {option.label.trim() || t("Answer")}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <div className="rounded-2xl rounded-br-md bg-accent px-3 py-2 text-sm">
+                {firstQuestion.options[0]?.label.trim() || t("Answer")}
+              </div>
+            </div>
+            {survey!.questions.length > 1 && (
+              <p className="py-1 text-center text-[11px] text-zinc-500">
+                {t("+{count} more questions", { count: survey!.questions.length - 1 })}
+              </p>
+            )}
+          </>
+        )}
         {(() => {
           const resolved = revealMessage.replace(/\{username\}/g, SAMPLE_USER);
           const hasToken = resolved.includes("{link}");
@@ -441,6 +495,11 @@ function DmScreen({
                       </div>
                     )}
                   </>
+                )}
+                {firstQuestion && survey?.whatsappButtonLabel != null && (
+                  <div className="mx-1.5 mb-1.5 rounded-xl bg-zinc-700 px-4 py-1.5 text-center text-sm font-medium text-white">
+                    {survey.whatsappButtonLabel || "WhatsApp"}
+                  </div>
                 )}
               </div>
             </div>
@@ -535,6 +594,7 @@ export default function CampaignPreview(props: CampaignPreviewProps) {
             followUpMessage={props.followUpMessage}
             followUpDelayMinutes={props.followUpDelayMinutes}
             linkUrl={props.linkUrl}
+            survey={props.survey}
           />
         )}
         {activeTab === "dmTrigger" && (
@@ -558,6 +618,7 @@ export default function CampaignPreview(props: CampaignPreviewProps) {
             followUpDelayMinutes={props.followUpDelayMinutes}
             linkUrl={props.linkUrl}
             inboundMessage={props.sampleComment}
+            survey={props.survey}
           />
         )}
       </Phone>

@@ -19,6 +19,13 @@ import {
   canManageWorkspace,
   getCurrentWorkspaceContext,
 } from "@/lib/workspace-access";
+import {
+  checkSurveyConfig,
+  normalizeWhatsappNumber,
+  surveyFieldsSchema,
+  withQuestionIds,
+} from "@/lib/survey/schema";
+import type { Prisma } from "@/app/generated/prisma/client";
 
 // This list is read-your-writes (created/imported campaigns must show up
 // immediately), so never cache it at the route or CDN layer.
@@ -69,6 +76,7 @@ const createAutomationSchema = z
     secondaryButtonLabel: z.string().max(20).optional().nullable(),
     isActive: z.boolean().optional().default(true),
     wholeWordMatch: z.boolean().optional().default(true),
+    ...surveyFieldsSchema,
   })
   // A campaign must target a specific post, any post, or the next reel.
   .refine(
@@ -87,7 +95,18 @@ const createAutomationSchema = z
       (Boolean(d.openingDmMessage?.trim()) &&
         Boolean(d.openingDmButtonLabel?.trim())),
     { message: "Opening DM needs a message and a button label", path: ["openingDmMessage"] }
-  );
+  )
+  .superRefine((d, ctx) => {
+    const problem = checkSurveyConfig({
+      surveyEnabled: d.surveyEnabled ?? false,
+      openingDmEnabled: d.openingDmEnabled,
+      surveyQuestions: d.surveyQuestions ?? [],
+      surveyDisqualifyMessage: d.surveyDisqualifyMessage,
+    });
+    if (problem) {
+      ctx.addIssue({ code: "custom", message: problem, path: ["surveyQuestions"] });
+    }
+  });
 
 const updateAutomationSchema = z.object({
   name: z.string().min(1).max(100).optional(),
@@ -129,7 +148,53 @@ const updateAutomationSchema = z.object({
     .optional()
     .nullable(),
   secondaryButtonLabel: z.string().max(20).optional().nullable(),
+  ...surveyFieldsSchema,
 });
+
+/**
+ * Survey columns as stored: question ids filled in, the WhatsApp number reduced
+ * to the digits wa.me expects, and blank texts saved as null. Only the fields
+ * present in `input` are returned, so a partial update leaves the rest alone.
+ */
+function surveyColumns(input: {
+  surveyEnabled?: boolean;
+  surveyIntroMessage?: string | null;
+  surveyQuestions?: Parameters<typeof withQuestionIds>[0];
+  surveyDisqualifyMessage?: string | null;
+  surveyWhatsappNumber?: string | null;
+  surveyWhatsappButtonLabel?: string | null;
+  surveyWhatsappPrefill?: string | null;
+}) {
+  const text = (value: string | null | undefined) =>
+    value === undefined ? undefined : value?.trim() || null;
+  return {
+    ...(input.surveyEnabled !== undefined
+      ? { surveyEnabled: input.surveyEnabled }
+      : {}),
+    ...(input.surveyIntroMessage !== undefined
+      ? { surveyIntroMessage: text(input.surveyIntroMessage) }
+      : {}),
+    ...(input.surveyQuestions !== undefined
+      ? {
+          surveyQuestions: withQuestionIds(
+            input.surveyQuestions
+          ) as unknown as Prisma.InputJsonValue,
+        }
+      : {}),
+    ...(input.surveyDisqualifyMessage !== undefined
+      ? { surveyDisqualifyMessage: text(input.surveyDisqualifyMessage) }
+      : {}),
+    ...(input.surveyWhatsappNumber !== undefined
+      ? { surveyWhatsappNumber: normalizeWhatsappNumber(input.surveyWhatsappNumber) }
+      : {}),
+    ...(input.surveyWhatsappButtonLabel !== undefined
+      ? { surveyWhatsappButtonLabel: text(input.surveyWhatsappButtonLabel) }
+      : {}),
+    ...(input.surveyWhatsappPrefill !== undefined
+      ? { surveyWhatsappPrefill: text(input.surveyWhatsappPrefill) }
+      : {}),
+  };
+}
 
 export async function GET(request: NextRequest) {
   const workspaceId = await getCurrentWorkspaceId();
@@ -416,6 +481,7 @@ export async function POST(request: NextRequest) {
         : null,
       isActive: parsed.data.isActive,
       wholeWordMatch: parsed.data.wholeWordMatch,
+      ...surveyColumns(parsed.data),
       workspaceId,
       instagramAccountId: instagramAccount.id,
       reportShareSlug: generateReportShareSlug(),
@@ -489,8 +555,50 @@ export async function PATCH(request: NextRequest) {
     trackedDestinationUrl,
     secondaryDestinationUrl,
     secondaryButtonLabel,
+    surveyEnabled,
+    surveyIntroMessage,
+    surveyQuestions,
+    surveyDisqualifyMessage,
+    surveyWhatsappNumber,
+    surveyWhatsappButtonLabel,
+    surveyWhatsappPrefill,
     ...automationData
   } = parsed.data;
+  const surveyData = surveyColumns({
+    surveyEnabled,
+    surveyIntroMessage,
+    surveyQuestions,
+    surveyDisqualifyMessage,
+    surveyWhatsappNumber,
+    surveyWhatsappButtonLabel,
+    surveyWhatsappPrefill,
+  });
+
+  // The survey rules span several fields, so check them on the campaign as it
+  // will be after this update, not on the partial payload.
+  const surveyProblem = checkSurveyConfig({
+    surveyEnabled: surveyEnabled ?? existing.surveyEnabled,
+    openingDmEnabled: automationData.openingDmEnabled ?? existing.openingDmEnabled,
+    surveyQuestions:
+      surveyQuestions ??
+      (Array.isArray(existing.surveyQuestions)
+        ? (existing.surveyQuestions as { options: { disqualify?: boolean }[] }[])
+        : []),
+    surveyDisqualifyMessage:
+      surveyDisqualifyMessage !== undefined
+        ? surveyDisqualifyMessage
+        : existing.surveyDisqualifyMessage,
+  });
+  if (surveyProblem) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: surveyProblem,
+        details: { fieldErrors: { surveyQuestions: [surveyProblem] } },
+      },
+      { status: 400 }
+    );
+  }
 
   // Moving a campaign to another account: it must be one of this workspace's.
   if (
@@ -548,7 +656,7 @@ export async function PATCH(request: NextRequest) {
   const updated = await prisma.$transaction(async (tx) => {
     const campaign = await tx.automation.update({
       where: { id: automationId },
-      data: automationData,
+      data: { ...automationData, ...surveyData },
     });
 
     await syncCampaignLinks(tx, {
