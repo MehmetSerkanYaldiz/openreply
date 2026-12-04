@@ -23,13 +23,16 @@ option.
 2. **Connect → Session pooler**: copy the connection string (port 5432, host
    `aws-…pooler.supabase.com`). The direct host is IPv6 only on free projects;
    the session pooler works over IPv4 and supports the migrations.
-3. Put the database password into the string. This is `DATABASE_URL`.
+3. Put the database password into the string. This is `DATABASE_URL`. Or
+   leave the password out (`postgresql://postgres.REF@HOST:5432/postgres`) and
+   set it as `DATABASE_PASSWORD`; it is encoded for you.
 
 ## 2. Redis: Redis Cloud
 
 1. Create a free database.
 2. Copy its public endpoint and default user password into
-   `redis://default:PASSWORD@HOST:PORT`. This is `REDIS_URL`.
+   `redis://default:PASSWORD@HOST:PORT`. This is `REDIS_URL`. Or use
+   `redis://default@HOST:PORT` and set the password as `REDIS_PASSWORD`.
 3. If the database settings allow it, set the eviction policy to `noeviction`;
    BullMQ logs a warning otherwise.
 
@@ -51,6 +54,7 @@ Environment variables (see `.env.example` for the full list):
 | `DB_POOL_MAX` | `8` (web and worker share one pool; Supabase's free session pooler allows 15) |
 | `DATABASE_URL` | the Supabase session pooler string |
 | `REDIS_URL` | the Redis Cloud string |
+| `DATABASE_PASSWORD`, `REDIS_PASSWORD` | optional: the passwords on their own, if the URLs above leave them out |
 | `NEXTAUTH_URL` | `https://` + your domain |
 | `NEXTAUTH_SECRET`, `CRON_SECRET` | long random strings |
 | `ENCRYPTION_KEY` | 64 hex characters (`openssl rand -hex 32`) |

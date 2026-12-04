@@ -6,12 +6,13 @@
 
 import { Queue } from "bullmq";
 import Redis from "ioredis";
+import { redisUrl } from "@/lib/connection-urls";
 
 let connection: Redis | null = null;
 
 export function getRedisConnection(): Redis {
   if (!connection) {
-    connection = new Redis(process.env.REDIS_URL!, {
+    connection = new Redis(redisUrl()!, {
       maxRetriesPerRequest: null, // Required by BullMQ
     });
   }
