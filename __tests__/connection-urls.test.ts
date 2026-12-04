@@ -50,3 +50,28 @@ describe("databaseUrl / redisUrl", () => {
     expect(redisUrl()).toBe("redis://default:inline@redis.example.com:13506");
   });
 });
+
+describe("cleanPassword", () => {
+  it("trims spaces and line breaks", async () => {
+    const { cleanPassword } = await import("@/lib/connection-urls");
+    expect(cleanPassword("  Abc123\n")).toBe("Abc123");
+  });
+
+  it("drops surrounding quotes", async () => {
+    const { cleanPassword } = await import("@/lib/connection-urls");
+    expect(cleanPassword('"Abc123"')).toBe("Abc123");
+    expect(cleanPassword("'Abc123'")).toBe("Abc123");
+  });
+
+  it("takes the password out of a pasted connection string", async () => {
+    const { cleanPassword } = await import("@/lib/connection-urls");
+    expect(
+      cleanPassword("postgresql://postgres.abc:S3cr%40t@pooler.example.com:5432/postgres"),
+    ).toBe("S3cr@t");
+  });
+
+  it("is used by withPassword", () => {
+    expect(withPassword("redis://default@h:1", " pw \n")).toBe("redis://default:pw@h:1");
+    expect(withPassword("redis://default@h:1", "   ")).toBe("redis://default@h:1");
+  });
+});

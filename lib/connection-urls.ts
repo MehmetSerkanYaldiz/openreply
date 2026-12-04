@@ -14,11 +14,32 @@ export function withPassword(
   url: string | undefined,
   password: string | undefined,
 ): string | undefined {
-  if (!url || !password) return url;
+  const cleaned = password === undefined ? "" : cleanPassword(password);
+  if (!url || !cleaned) return url;
   const parsed = new URL(url);
   // encodeURIComponent also escapes "%", which the URL setter would leave as is.
-  parsed.password = encodeURIComponent(password);
+  parsed.password = encodeURIComponent(cleaned);
   return parsed.toString();
+}
+
+/**
+ * Forgives the usual paste mistakes in a password field: spaces or a line
+ * break around it, surrounding quotes, or a whole connection string pasted
+ * where only its password belongs.
+ */
+export function cleanPassword(raw: string): string {
+  let value = raw.trim();
+  const quoted = value.match(/^(["'])([\s\S]*)\1$/);
+  if (quoted) value = quoted[2];
+  if (value.includes("://")) {
+    try {
+      const fromUrl = decodeURIComponent(new URL(value).password);
+      if (fromUrl) return fromUrl;
+    } catch {
+      // Not a URL after all: use the value as it is.
+    }
+  }
+  return value;
 }
 
 export function databaseUrl(): string | undefined {
