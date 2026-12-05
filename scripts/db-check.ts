@@ -5,10 +5,13 @@
  * wrong or mis-pasted password shows up with a clear reason instead of
  * Prisma's generic P1000. It never prints the password itself.
  *
- * Usage: tsx scripts/db-check.ts   (exits 1 when the connection fails)
+ * Also reports whether Redis accepts its password (a warning, never fatal).
+ *
+ * Usage: tsx scripts/db-check.ts   (exits 1 when the database connection fails)
  */
+import Redis from "ioredis";
 import pg from "pg";
-import { cleanPassword, databaseUrl } from "../lib/connection-urls";
+import { cleanPassword, databaseUrl, redisUrl } from "../lib/connection-urls";
 
 try {
   process.loadEnvFile(".env");
@@ -51,7 +54,50 @@ function describePassword(raw: string | undefined) {
   );
 }
 
+/** Reports whether Redis accepts the configured password. Never fatal. */
+async function checkRedis() {
+  describeUrl("REDIS_URL", process.env.REDIS_URL);
+  const raw = process.env.REDIS_PASSWORD;
+  console.log(
+    raw === undefined
+      ? "[db-check] REDIS_PASSWORD: not set"
+      : `[db-check] REDIS_PASSWORD: set, ${cleanPassword(raw).length} characters used`,
+  );
+  const url = redisUrl();
+  if (!url) return;
+  const redis = new Redis(url, {
+    lazyConnect: true,
+    connectTimeout: 10_000,
+    maxRetriesPerRequest: 1,
+    retryStrategy: () => null,
+  });
+  // The auth error arrives as an "error" event; the rejected promise only
+  // says the connection closed.
+  let lastError: Error | undefined;
+  redis.on("error", (error: Error) => {
+    lastError = error;
+  });
+  try {
+    await redis.connect();
+    await redis.ping();
+    console.log("[db-check] OK: connected to Redis");
+  } catch (error) {
+    const message =
+      lastError?.message ?? (error instanceof Error ? error.message : String(error));
+    console.warn(`[db-check] WARNING: Redis failed: ${message}`);
+    if (/WRONGPASS|NOAUTH|password/i.test(message)) {
+      console.warn(
+        "[db-check] Redis rejected the password. Set the same password in Redis Cloud " +
+          "(Default user) and in REDIS_PASSWORD.",
+      );
+    }
+  } finally {
+    redis.disconnect();
+  }
+}
+
 async function main() {
+  await checkRedis();
   describeUrl("DATABASE_URL", process.env.DATABASE_URL);
   describePassword(process.env.DATABASE_PASSWORD);
 
