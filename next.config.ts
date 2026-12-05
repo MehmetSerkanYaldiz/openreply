@@ -19,6 +19,10 @@ const nextConfig: NextConfig = {
       cpus: 1,
       serverSourceMaps: false,
       turbopackMemoryLimit: 512 * 1024 * 1024,
+      // Run PostCSS/Tailwind in worker threads instead of child processes that
+      // connect back over a local socket, which Hostinger's build sandbox
+      // does not allow ("node process exited before we could connect to it").
+      turbopackPluginRuntimeStrategy: "workerThreads",
     },
   }),
 };
