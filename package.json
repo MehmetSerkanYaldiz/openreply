@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "prisma generate && next build",
     "vercel-build": "prisma generate && prisma migrate deploy && next build",
-    "build:hostinger": "prisma generate && tsx scripts/db-check.ts && prisma migrate deploy && next build",
+    "build:hostinger": "prisma generate && tsx scripts/db-check.ts && prisma migrate deploy && LOW_MEMORY_BUILD=true next build",
     "start": "next start",
     "lint": "eslint",
     "db:generate": "prisma generate",

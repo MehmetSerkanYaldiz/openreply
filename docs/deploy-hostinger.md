@@ -42,8 +42,11 @@ In hPanel: **Websites → Create site → Web App (Node.js)**, pick the domain,
 then **Import Git Repository** (or upload a ZIP of the repository).
 
 - Framework: Next.js. Node.js version: 22.x or 24.x.
-- Build command: `npm run build:hostinger` (generates the Prisma client, runs
-  the database migrations, builds).
+- Build command: `npm run build:hostinger` (generates the Prisma client,
+  checks the database connection, runs the migrations, builds). It builds in
+  low-memory mode (`LOW_MEMORY_BUILD=true`, see `next.config.ts`): no React
+  Compiler, no type checking, one worker. The default build peaks near 2 GB,
+  more than these plans allow. Run `npm run typecheck` before deploying.
 - Start command: `npm run start`.
 
 Environment variables (see `.env.example` for the full list):
