@@ -5,14 +5,16 @@ import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/db/client";
 import { ensureWorkspaceForUser, getPrimaryWorkspace } from "@/lib/workspace";
 import { isEmailAllowedToSignIn } from "@/lib/env";
+import { smtpUrl } from "@/lib/connection-urls";
 
 type AdapterPrismaClient = Parameters<typeof PrismaAdapter>[0];
 
 const emailFrom = process.env.EMAIL_FROM ?? "OpenReply <login@example.com>";
 // Setting EMAIL_SERVER switches magic links to your own SMTP server, for
 // self-hosters who do not want a third-party mail service. Resend stays the
-// default, so an existing deployment is unaffected.
-const smtpServer = process.env.EMAIL_SERVER;
+// default, so an existing deployment is unaffected. EMAIL_PASSWORD, when set,
+// supplies the mailbox password so it can stay out of the URL.
+const smtpServer = smtpUrl();
 
 /**
  * Provider id the login form has to sign in with. It differs per transport,

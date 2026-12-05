@@ -75,3 +75,12 @@ describe("cleanPassword", () => {
     expect(withPassword("redis://default@h:1", "   ")).toBe("redis://default@h:1");
   });
 });
+
+describe("smtpUrl", () => {
+  it("puts EMAIL_PASSWORD into EMAIL_SERVER and keeps the encoded user", async () => {
+    const { smtpUrl } = await import("@/lib/connection-urls");
+    process.env.EMAIL_SERVER = "smtps://no-reply%40example.de@smtp.hostinger.com:465";
+    process.env.EMAIL_PASSWORD = "Mail1234x";
+    expect(smtpUrl()).toBe("smtps://no-reply%40example.de:Mail1234x@smtp.hostinger.com:465");
+  });
+});

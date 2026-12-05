@@ -61,7 +61,7 @@ Environment variables (see `.env.example` for the full list):
 | `NEXTAUTH_URL` | `https://` + your domain |
 | `NEXTAUTH_SECRET`, `CRON_SECRET` | long random strings |
 | `ENCRYPTION_KEY` | 64 hex characters (`openssl rand -hex 32`) |
-| `EMAIL_SERVER`, `EMAIL_FROM` | your mailbox's SMTP, or `RESEND_API_KEY` instead |
+| `EMAIL_SERVER`, `EMAIL_FROM` | your mailbox's SMTP (Hostinger: `smtps://you%40domain@smtp.hostinger.com:465`, password in `EMAIL_PASSWORD`), or `RESEND_API_KEY` instead |
 | `ALLOWED_EMAILS` | the addresses allowed to sign in |
 | Meta variables | from your Meta app, as in `docs/setup.md` |
 

@@ -5,13 +5,16 @@
  * wrong or mis-pasted password shows up with a clear reason instead of
  * Prisma's generic P1000. It never prints the password itself.
  *
- * Also reports whether Redis accepts its password (a warning, never fatal).
+ * Also reports whether Redis and the login mail server (EMAIL_SERVER) accept
+ * their passwords, and whether sign-in is limited by ALLOWED_EMAILS. Those are
+ * warnings, never fatal.
  *
  * Usage: tsx scripts/db-check.ts   (exits 1 when the database connection fails)
  */
 import Redis from "ioredis";
+import nodemailer from "nodemailer";
 import pg from "pg";
-import { cleanPassword, databaseUrl, redisUrl } from "../lib/connection-urls";
+import { cleanPassword, databaseUrl, redisUrl, smtpUrl } from "../lib/connection-urls";
 
 try {
   process.loadEnvFile(".env");
@@ -96,8 +99,36 @@ async function checkRedis() {
   }
 }
 
+/** Reports whether the SMTP server for login links accepts the login. */
+async function checkMail() {
+  const allowed = (process.env.ALLOWED_EMAILS ?? "").split(",").filter((e) => e.trim());
+  console.log(
+    allowed.length
+      ? `[db-check] ALLOWED_EMAILS: ${allowed.length} address(es) may sign in`
+      : "[db-check] WARNING: ALLOWED_EMAILS is empty, so anyone can sign up",
+  );
+  const url = smtpUrl();
+  if (!url) {
+    console.log("[db-check] EMAIL_SERVER: not set (Resend is used for login links)");
+    return;
+  }
+  describeUrl("EMAIL_SERVER", process.env.EMAIL_SERVER);
+  const raw = process.env.EMAIL_PASSWORD;
+  if (raw !== undefined) {
+    console.log(`[db-check] EMAIL_PASSWORD: set, ${cleanPassword(raw).length} characters used`);
+  }
+  try {
+    await nodemailer.createTransport(url, { connectionTimeout: 10_000 }).verify();
+    console.log("[db-check] OK: the mail server accepted the login");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[db-check] WARNING: mail server check failed: ${message}`);
+  }
+}
+
 async function main() {
   await checkRedis();
+  await checkMail();
   describeUrl("DATABASE_URL", process.env.DATABASE_URL);
   describePassword(process.env.DATABASE_PASSWORD);
 

@@ -4,8 +4,9 @@
  *
  * Some hosting panels make it awkward to splice a password into the middle of
  * a URL, and a password containing characters such as @, # or / breaks the URL
- * unless it is percent-encoded. When DATABASE_PASSWORD or REDIS_PASSWORD is
- * set, it is encoded and placed into the matching URL; otherwise the URL is
+ * unless it is percent-encoded. When DATABASE_PASSWORD, REDIS_PASSWORD or
+ * EMAIL_PASSWORD (for EMAIL_SERVER) is set, it is encoded and placed into the
+ * matching URL; otherwise the URL is
  * used exactly as given, so existing deployments are unaffected.
  *
  * This file has no imports so prisma.config.ts can load it too.
@@ -48,4 +49,8 @@ export function databaseUrl(): string | undefined {
 
 export function redisUrl(): string | undefined {
   return withPassword(process.env.REDIS_URL, process.env.REDIS_PASSWORD);
+}
+
+export function smtpUrl(): string | undefined {
+  return withPassword(process.env.EMAIL_SERVER, process.env.EMAIL_PASSWORD);
 }
